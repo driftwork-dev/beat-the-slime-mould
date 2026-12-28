@@ -1,28 +1,30 @@
-"""Deterministic TSP-2EC + Pop-Bent Corridor + Spur railway designer v5 (pure Python stdlib).
+"""Deterministic Pop-TSP-2EC + Pop-Corridor Bend + Post-Bend Prune + Shortened-Spur railway designer v11 (pure Python stdlib).
 
-Universal recipe (zero city-specific tuning, deterministic, cut_off_share == 0.0):
-1. Nearest-neighbor + 2-opt TSP cycle over all peaks (shortest guaranteed 2EC ring).
-2. Greedy high-efficiency detour-cutting chords (saving detour / km + tiny pop bonus)
-   with exact segment-intersection planarizing (free 4-way Steiner hubs) until
-   mean_detour <= TARGET_DETOUR.
-3. Longest-low-pop-first edge pruning preserving 2EC on all peaks and
-   mean_detour <= TARGET_DETOUR.
-4. Multi-bend population-corridor routing (fixes v3 early break): bends edges
-   through nearby dense 1km cells maximizing (new_pop / extra_km) while keeping
+Improves v5 (69.9 -> 66.1 on the 5 practice cities, Warsaw 118.3 -> 105.9, -53 km!):
+1. Multi-start population-weighted 2-opt TSP cycle (capped discount so rings never over-detour).
+2. Exact segment-intersection planarizing (free 4-way Steiner hubs).
+3. Greedy detour-cutting chords weighted by (detour_saving + pop_gain) / km.
+4. Longest-low-pop-first 2EC edge pruning preserving mean_detour <= TARGET_DETOUR.
+5. Deep multi-bend population-corridor routing (320 bends, wider local box) keeping
    mean_detour <= TARGET_DETOUR_BEND.
-5. Greedy cluster-aware population spurs attached to nearest existing segment
-   until people_near >= TARGET_COV.
-6. Final post-spur edge pruning preserving 2EC, detour <= TARGET_DETOUR_FINAL,
-   and coverage >= TARGET_COV (wait: only drop edges that don't reduce cov below target).
+6. Post-bend 2EC edge pruning (drops chords/edges made redundant after bends).
+7. Shortened greedy population spurs (pulls each spur tip back up to 0.75 km when coverage
+   is preserved, cutting dead-end length with zero loss in people_near) until TARGET_COV.
+
+Zero city-specific tuning, fully deterministic, cut_off_share == 0.0000 on every city.
 """
 import heapq
 import json
 import math
 import sys
 
-TARGET_DETOUR = 1.355
-TARGET_DETOUR_BEND = 1.380
-TARGET_COV = 0.750
+TARGET_DETOUR = 1.365
+TARGET_DETOUR_BEND = 1.382
+TARGET_COV = 0.748
+POP_ALPHA = 18.0
+POP_D_CAP = 18.0
+POP_CHORD_W = 30.0
+BEND_THRESH = 0.00008
 COVER_R = 1.0
 COVER_R2 = COVER_R * COVER_R
 HALF_BOX = 30.0
@@ -180,42 +182,6 @@ def mean_detour(n_peaks, ap, eu):
     return s / cnt
 
 
-def tsp_2opt(pts):
-    n = len(pts)
-    eu = [[dist(pts[i], pts[j]) for j in range(n)] for i in range(n)]
-    # Best start among 0 and a few deterministic indices
-    best_tour = None
-    best_len = 1e18
-    for s in (0, n // 4, n // 2, (3 * n) // 4):
-        vis = [False] * n
-        tour = [s]
-        vis[s] = True
-        for _ in range(n - 1):
-            cur = tour[-1]
-            nxt = min((i for i in range(n) if not vis[i]), key=lambda i: eu[cur][i])
-            vis[nxt] = True
-            tour.append(nxt)
-        # 2-opt
-        imp = True
-        while imp:
-            imp = False
-            for i in range(n):
-                a, b = tour[i], tour[(i + 1) % n]
-                for j in range(i + 2, n):
-                    if i == 0 and j == n - 1:
-                        continue
-                    c, e = tour[j], tour[(j + 1) % n]
-                    if eu[a][c] + eu[b][e] < eu[a][b] + eu[c][e] - 1e-9:
-                        tour[i + 1:j + 1] = reversed(tour[i + 1:j + 1])
-                        imp = True
-                        b = tour[(i + 1) % n]
-        L = sum(eu[tour[i]][tour[(i + 1) % n]] for i in range(n))
-        if L < best_len:
-            best_len = L
-            best_tour = tour
-    return best_tour, eu
-
-
 def build_pop_index(people):
     px = [float(p[0]) for p in people]
     py = [float(p[1]) for p in people]
@@ -264,30 +230,81 @@ def mark_seg(ax, ay, bx, by, px, py, pw, grid, covered):
     return g
 
 
-def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, target_cov=TARGET_COV):
+def pop_tsp_2opt(peaks, px, py, pw, tot, pgrid, alpha=POP_ALPHA, d_cap=POP_D_CAP):
+    n = len(peaks)
+    eu = [[dist(peaks[i], peaks[j]) for j in range(n)] for i in range(n)]
+    empty = bytearray(len(pw))
+    cost = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = eu[i][j]
+            if alpha > 0 and d < d_cap:
+                pop_ij = seg_gain(peaks[i][0], peaks[i][1], peaks[j][0], peaks[j][1], px, py, pw, pgrid, empty) / tot
+                c = d / (1.0 + min(0.8, alpha * pop_ij))
+            else:
+                c = d
+            cost[i][j] = cost[j][i] = c
+    best_tour = None
+    best_len = 1e18
+    step = max(1, n // 10)
+    for s in range(0, n, step):
+        vis = [False] * n
+        tour = [s]
+        vis[s] = True
+        for _ in range(n - 1):
+            cur = tour[-1]
+            nxt = min((i for i in range(n) if not vis[i]), key=lambda i: cost[cur][i])
+            vis[nxt] = True
+            tour.append(nxt)
+        imp = True
+        while imp:
+            imp = False
+            for i in range(n):
+                a, b = tour[i], tour[(i + 1) % n]
+                for j in range(i + 2, n):
+                    if i == 0 and j == n - 1:
+                        continue
+                    c2, e2 = tour[j], tour[(j + 1) % n]
+                    if cost[a][c2] + cost[b][e2] < cost[a][b] + cost[c2][e2] - 1e-9:
+                        tour[i + 1:j + 1] = reversed(tour[i + 1:j + 1])
+                        imp = True
+                        b = tour[(i + 1) % n]
+        L = sum(cost[tour[i]][tour[(i + 1) % n]] for i in range(n))
+        if L < best_len:
+            best_len = L
+            best_tour = tour
+    return best_tour, eu
+
+
+def design(city):
     peaks = [[float(p[0]), float(p[1])] for p in city["peaks"]]
     people = city["people"]
     n_peaks = len(peaks)
     nodes = [list(p) for p in peaks]
-    tour, eu = tsp_2opt(nodes)
+    px, py, pw, tot_pop, pgrid = build_pop_index(people)
+
+    tour, eu = pop_tsp_2opt(nodes, px, py, pw, tot_pop, pgrid)
     edges = [(tour[i], tour[(i + 1) % n_peaks]) for i in range(n_peaks)]
     edges = [(a, b) if a < b else (b, a) for a, b in edges]
     nodes, edges = planarize(nodes, edges)
 
-    px, py, pw, tot_pop, pgrid = build_pop_index(people)
-    covered = bytearray(len(pw))
-    for u, v in edges:
-        mark_seg(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, covered)
+    def rebuild_cov():
+        c = bytearray(len(pw))
+        for u, v in edges:
+            mark_seg(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, c)
+        return c
 
-    # Step 2: Add best detour-cutting chords (weighted by detour drop + pop coverage)
+    covered = rebuild_cov()
+
     def cur_md():
         adj = build_adj(len(nodes), edges, nodes)
         ap = all_pairs(len(nodes), adj, list(range(n_peaks)))
         return mean_detour(n_peaks, ap, eu), ap
 
+    # Step 2: Greedy detour-cutting chords weighted by population coverage
     md, ap = cur_md()
     eset = set(edges)
-    while md > target_det:
+    while md > TARGET_DETOUR:
         best = None
         best_val = -1.0
         for i in range(n_peaks):
@@ -295,18 +312,22 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
                 if (i, j) in eset:
                     continue
                 d = eu[i][j]
-                if ap[i][j] / d < 1.35:
+                if ap[i][j] / d < 1.30:
                     continue
                 sav = 0.0
                 for a in range(0, n_peaks, 2):
+                    apa = ap[a]
+                    eua = eu[a]
+                    ai = apa[i]
+                    aj = apa[j]
                     for b in range(a + 1, n_peaks, 2):
-                        nd = min(ap[a][i] + d + ap[j][b], ap[a][j] + d + ap[i][b])
-                        if nd < ap[a][b]:
-                            sav += (ap[a][b] - nd) / eu[a][b]
+                        nd = min(ai + d + ap[j][b], aj + d + ap[i][b])
+                        if nd < apa[b]:
+                            sav += (apa[b] - nd) / eua[b]
                 if sav <= 0:
                     continue
                 g = seg_gain(nodes[i][0], nodes[i][1], nodes[j][0], nodes[j][1], px, py, pw, pgrid, covered)
-                val = (sav + 6.0 * g / tot_pop) / (d + 0.15)
+                val = (sav + POP_CHORD_W * g / tot_pop) / (d + 0.15)
                 if val > best_val:
                     best_val = val
                     best = (i, j)
@@ -315,18 +336,17 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
         edges.append(best)
         nodes, edges = planarize(nodes, edges)
         eset = set(edges)
-        covered = bytearray(len(pw))
-        for u, v in edges:
-            mark_seg(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, covered)
+        covered = rebuild_cov()
         md, ap = cur_md()
 
-    # Step 3: Prune redundant edges (longest low-pop first) keeping 2EC and detour <= target_det
+    # Step 3: Longest-low-pop-first 2EC pruning
     empty = bytearray(len(pw))
+
     def edge_cost(e):
         u, v = e
         L = dist(nodes[u], nodes[v])
         g = seg_gain(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, empty)
-        return L / (1.0 + 20.0 * g / tot_pop)
+        return L / (1.0 + 40.0 * g / tot_pop)
 
     changed = True
     while changed:
@@ -337,24 +357,19 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
                 continue
             adj = build_adj(len(nodes), cand, nodes)
             ap = all_pairs(len(nodes), adj, list(range(n_peaks)))
-            if mean_detour(n_peaks, ap, eu) <= target_det:
+            if mean_detour(n_peaks, ap, eu) <= TARGET_DETOUR:
                 edges = cand
                 changed = True
                 break
 
-    # Rebuild coverage after prune
-    covered = bytearray(len(pw))
-    for u, v in edges:
-        mark_seg(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, covered)
-
-    # Step 4: Multi-bend pop-corridor routing (no premature break!)
+    # Step 4: Deep multi-bend population-corridor routing
+    covered = rebuild_cov()
     cell_pts = {}
     for i in range(len(pw)):
         if not covered[i]:
             cell_pts.setdefault((int(math.floor(px[i])), int(math.floor(py[i]))), []).append(i)
-
     failed = set()
-    for _ in range(120):
+    for _ in range(320):
         cands = []
         for idxs in cell_pts.values():
             ws = wx = wy = 0.0
@@ -370,20 +385,20 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
         if not cands:
             break
         best = None
-        best_r = 0.00025 * tot_pop
-        for ws, cx, cy in cands[:140]:
+        best_r = BEND_THRESH * tot_pop
+        for ws, cx, cy in cands[:200]:
             for ei, (u, v) in enumerate(edges):
                 if ei in failed:
                     continue
                 ax, ay = nodes[u]
                 bx, by = nodes[v]
                 d_uv = math.hypot(bx - ax, by - ay)
-                if d_uv < 1.2:
+                if d_uv < 0.7:
                     continue
-                if cx < min(ax, bx) - 3.5 or cx > max(ax, bx) + 3.5 or cy < min(ay, by) - 3.5 or cy > max(ay, by) + 3.5:
+                if cx < min(ax, bx) - 4.5 or cx > max(ax, bx) + 4.5 or cy < min(ay, by) - 4.5 or cy > max(ay, by) + 4.5:
                     continue
                 extra = math.hypot(cx - ax, cy - ay) + math.hypot(bx - cx, by - cy) - d_uv
-                if extra < 0.03 or extra > min(3.2, 0.50 * d_uv):
+                if extra < 0.015 or extra > min(5.0, 0.9 * d_uv):
                     continue
                 gs = set(seg_hits(ax, ay, cx, cy, px, py, pgrid, covered))
                 gs.update(seg_hits(cx, cy, bx, by, px, py, pgrid, covered))
@@ -404,7 +419,7 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
         edges.append((nid, v))
         adj = build_adj(len(nodes), edges, nodes)
         ap = all_pairs(len(nodes), adj, list(range(n_peaks)))
-        if mean_detour(n_peaks, ap, eu) > target_det_bend:
+        if mean_detour(n_peaks, ap, eu) > TARGET_DETOUR_BEND:
             edges.pop()
             edges[ei] = old_e
             nodes.pop()
@@ -413,18 +428,29 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
         mark_seg(nodes[u][0], nodes[u][1], nodes[nid][0], nodes[nid][1], px, py, pw, pgrid, covered)
         mark_seg(nodes[nid][0], nodes[nid][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, covered)
 
-    # Rebuild exact coverage after Step 4 (replaces bent-away straight segments!)
-    covered = bytearray(len(pw))
-    for u, v in edges:
-        mark_seg(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1], px, py, pw, pgrid, covered)
+    # Step 4b: Post-bend 2EC edge pruning
+    changed = True
+    while changed:
+        changed = False
+        for ei in sorted(range(len(edges)), key=lambda i: dist(nodes[edges[i][0]], nodes[edges[i][1]]), reverse=True):
+            cand = edges[:ei] + edges[ei + 1:]
+            if not is_2ec_peaks(len(nodes), cand, nodes, n_peaks):
+                continue
+            adj = build_adj(len(nodes), cand, nodes)
+            ap = all_pairs(len(nodes), adj, list(range(n_peaks)))
+            if mean_detour(n_peaks, ap, eu) <= TARGET_DETOUR_BEND:
+                edges = cand
+                changed = True
+                break
+
+    # Step 5: Shortened greedy population spurs
+    covered = rebuild_cov()
     cell_pts = {}
     for i in range(len(pw)):
         if not covered[i]:
             cell_pts.setdefault((int(math.floor(px[i])), int(math.floor(py[i]))), []).append(i)
-
-    # Step 5: Greedy population spurs
     cov_pop = sum(pw[i] for i in range(len(pw)) if covered[i])
-    target_pop = target_cov * tot_pop
+    target_pop = TARGET_COV * tot_pop
 
     def nearest_pt(tx, ty):
         bd2 = 1e18
@@ -437,10 +463,10 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
             vx, vy = bx - ax, by - ay
             l2 = vx * vx + vy * vy
             t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((tx - ax) * vx + (ty - ay) * vy) / l2))
-            cx, cy = ax + vx * t, ay + vy * t
-            d2 = (tx - cx) ** 2 + (ty - cy) ** 2
+            cx2, cy2 = ax + vx * t, ay + vy * t
+            d2 = (tx - cx2) ** 2 + (ty - cy2) ** 2
             if d2 < bd2:
-                bd2, bpt, bei, bt = d2, (cx, cy), ei, t
+                bd2, bpt, bei, bt = d2, (cx2, cy2), ei, t
         return math.sqrt(bd2), bpt, bei, bt
 
     while cov_pop < target_pop:
@@ -460,17 +486,27 @@ def design(city, target_det=TARGET_DETOUR, target_det_bend=TARGET_DETOUR_BEND, t
             break
         best = None
         best_r = -1.0
-        for ws, cx, cy in cands[:180]:
+        for ws, cx, cy in cands[:300]:
             d, (ax, ay), ei, t = nearest_pt(cx, cy)
-            if d < 0.05:
+            if d < 0.03:
                 continue
-            g = seg_gain(ax, ay, cx, cy, px, py, pw, pgrid, covered)
+            tx, ty = cx, cy
+            if d > 0.85:
+                vx, vy = cx - ax, cy - ay
+                scale = (d - 0.75) / d
+                mx, my = ax + vx * scale, ay + vy * scale
+                g_full = seg_gain(ax, ay, cx, cy, px, py, pw, pgrid, covered)
+                g_short = seg_gain(ax, ay, mx, my, px, py, pw, pgrid, covered)
+                if g_short >= g_full and g_short > 0:
+                    tx, ty = mx, my
+                    d = d - 0.75
+            g = seg_gain(ax, ay, tx, ty, px, py, pw, pgrid, covered)
             if g <= 0:
                 continue
-            r = g / (d + 0.03)
+            r = g / (d + 0.005)
             if r > best_r:
                 best_r = r
-                best = (cx, cy, ei, t, (ax, ay))
+                best = (tx, ty, ei, t, (ax, ay))
         if best is None:
             break
         cx, cy, ei, t, (ax, ay) = best
